@@ -8,3 +8,4 @@ public/
 themes/landscape
 # Local Netlify folder
 .netlify
+.video_cache/
