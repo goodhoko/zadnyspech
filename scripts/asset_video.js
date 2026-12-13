@@ -28,12 +28,9 @@ const MAXRATE = [
 
 const VIDEO_EXT = /\.(mp4|m4v|mov|webm)$/i;
 
-// Cache key → pending probe, so each video is probed once per change.
+// Cache key → pending probe. Posts render concurrently and the generator needs
+// the same plan, so this makes each video version probed only once per process.
 const plans = new Map();
-// Cache file → pending encode, so the same rendition isn't encoded twice.
-const encodes = new Map();
-// Encodes run one at a time; ffmpeg already uses all cores.
-let queue = Promise.resolve();
 
 function run(cmd, args) {
   return new Promise((resolve, reject) => {
@@ -76,7 +73,10 @@ function lerp(a, b, t) {
 // MAXRATE anchors (scaled linearly below 720p, extrapolated above 2160p).
 function maxrateFor(pixels, fps) {
   const t = Math.min(Math.max((fps - 30) / 30, 0), 1);
-  const rates = MAXRATE.map((r) => ({ pixels: r.pixels, kbps: lerp(r.fps30, r.fps60, t) }));
+  const rates = MAXRATE.map((r) => ({
+    pixels: r.pixels,
+    kbps: lerp(r.fps30, r.fps60, t),
+  }));
   if (pixels <= rates[0].pixels) {
     return Math.round((rates[0].kbps * pixels) / rates[0].pixels);
   }
@@ -84,7 +84,9 @@ function maxrateFor(pixels, fps) {
   while (i < rates.length - 1 && pixels > rates[i].pixels) i++;
   const lo = rates[i - 1];
   const hi = rates[i];
-  return Math.round(lerp(lo.kbps, hi.kbps, (pixels - lo.pixels) / (hi.pixels - lo.pixels)));
+  return Math.round(
+    lerp(lo.kbps, hi.kbps, (pixels - lo.pixels) / (hi.pixels - lo.pixels)),
+  );
 }
 
 function encode(source, target, { scaleTo: shortSide, maxrate }) {
@@ -131,7 +133,9 @@ function encode(source, target, { scaleTo: shortSide, maxrate }) {
   ];
 
   return new Promise((resolve, reject) => {
-    const ffmpeg = spawn("ffmpeg", args, { stdio: ["ignore", "inherit", "inherit"] });
+    const ffmpeg = spawn("ffmpeg", args, {
+      stdio: ["ignore", "inherit", "inherit"],
+    });
     ffmpeg.on("error", (err) =>
       reject(
         err.code === "ENOENT"
@@ -142,7 +146,9 @@ function encode(source, target, { scaleTo: shortSide, maxrate }) {
     ffmpeg.on("close", (code) => {
       if (code !== 0) {
         fs.rmSync(tmp, { force: true });
-        return reject(new Error(`asset_video: ffmpeg failed (${code}) for ${source}`));
+        return reject(
+          new Error(`asset_video: ffmpeg failed (${code}) for ${source}`),
+        );
       }
       fs.renameSync(tmp, target);
       resolve();
@@ -150,31 +156,30 @@ function encode(source, target, { scaleTo: shortSide, maxrate }) {
   });
 }
 
-function ensureRendition(source, variant) {
+// Only called from the generator, which Hexo never runs concurrently
+// (`_generate` bails while one is in progress) and which awaits each encode, so
+// encodes already run one at a time and are never duplicated.
+async function ensureRendition(source, variant) {
   const { cacheFile, label } = variant;
   if (fs.existsSync(cacheFile)) {
-    return Promise.resolve();
+    return;
   }
-  if (!encodes.has(cacheFile)) {
-    const rel = path.relative(hexo.base_dir, source);
-    const job = queue.then(async () => {
-      hexo.log.info(`asset_video: encoding ${rel} → ${label}`);
-      const start = Date.now();
-      await encode(source, cacheFile, variant);
-      hexo.log.info(
-        `asset_video: encoded ${rel} → ${label} in ${Math.round((Date.now() - start) / 1000)}s`,
-      );
-    });
-    // Keep the queue going even if one encode fails.
-    queue = job.catch(() => {});
-    encodes.set(cacheFile, job);
-    job.finally(() => encodes.delete(cacheFile));
-  }
-  return encodes.get(cacheFile);
+  const rel = path.relative(hexo.base_dir, source);
+  hexo.log.info(`asset_video: encoding ${rel} → ${label}`);
+  const start = Date.now();
+  await encode(source, cacheFile, variant);
+  hexo.log.info(
+    `asset_video: encoded ${rel} → ${label} in ${Math.round(
+      (Date.now() - start) / 1000,
+    )}s`,
+  );
 }
 
-function escapeAttr(str) {
-  return String(str).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 // Swaps the video source while keeping the playhead and play state.
@@ -183,7 +188,7 @@ const SWITCHER_SCRIPT = `(function (q) {
   var links = q.querySelectorAll("a");
   function mark() {
     links.forEach(function (a) {
-      a.classList.toggle("active", v.currentSrc.endsWith(a.dataset.src.slice(1)));
+      a.classList.toggle("active", v.currentSrc === a.href);
     });
   }
   v.addEventListener("loadedmetadata", mark);
@@ -192,7 +197,7 @@ const SWITCHER_SCRIPT = `(function (q) {
       e.preventDefault();
       if (a.classList.contains("active")) return;
       var t = v.currentTime, paused = v.paused;
-      v.src = a.dataset.src;
+      v.src = a.href;
       v.addEventListener("loadedmetadata", function () {
         v.currentTime = t;
         if (!paused) v.play();
@@ -206,7 +211,10 @@ function videoAssets() {
   return hexo
     .model("PostAsset")
     .toArray()
-    .filter((asset) => VIDEO_EXT.test(asset.slug) && asset.path && fs.existsSync(asset.source));
+    .filter(
+      (asset) =>
+        VIDEO_EXT.test(asset.slug) && asset.path && fs.existsSync(asset.source),
+    );
 }
 
 // Renditions for a source video: the source resolution, plus 1080p when the
@@ -216,33 +224,38 @@ function planVideo(source) {
   const key = crypto
     .createHash("sha1")
     .update(
-      [path.relative(hexo.base_dir, source), stat.size, stat.mtimeMs, SETTINGS_VERSION].join("\0"),
+      [
+        path.relative(hexo.base_dir, source),
+        stat.size,
+        stat.mtimeMs,
+        SETTINGS_VERSION,
+      ].join("\0"),
     )
     .digest("hex");
 
   if (!plans.has(key)) {
-    plans.set(
-      key,
-      probe(source).then(({ width, height, fps }) => {
-        const shortSide = Math.min(width, height);
-        const variants = [{ height: shortSide, scaleTo: null }];
-        if (shortSide > FULL_HD) {
-          variants.push({ height: FULL_HD, scaleTo: FULL_HD });
-        }
-        const base = path.basename(source, path.extname(source));
-        return variants.map((v) => {
-          const label = `${v.height}p`;
-          const scale = v.height / shortSide;
-          return {
-            label,
-            scaleTo: v.scaleTo,
-            maxrate: maxrateFor(width * scale * height * scale, fps),
-            name: `${base}.${label}.mp4`,
-            cacheFile: path.join(CACHE_DIR, `${key}.${label}.mp4`),
-          };
-        });
-      }),
-    );
+    const plan = probe(source).then(({ width, height, fps }) => {
+      const shortSide = Math.min(width, height);
+      const variants = [{ height: shortSide, scaleTo: null }];
+      if (shortSide > FULL_HD) {
+        variants.push({ height: FULL_HD, scaleTo: FULL_HD });
+      }
+      const base = path.basename(source, path.extname(source));
+      return variants.map((v) => {
+        const label = `${v.height}p`;
+        const scale = v.height / shortSide;
+        return {
+          label,
+          scaleTo: v.scaleTo,
+          maxrate: maxrateFor(width * scale * height * scale, fps),
+          name: `${base}.${label}.mp4`,
+          cacheFile: path.join(CACHE_DIR, `${key}.${label}.mp4`),
+        };
+      });
+    });
+    // Forget failed probes so they're retried, e.g. on the next `hexo server` reload.
+    plan.catch(() => plans.delete(key));
+    plans.set(key, plan);
   }
   return plans.get(key);
 }
@@ -255,9 +268,13 @@ hexo.extend.tag.register(
       args[1] ||
       "Čas vylézt z jeskyně a začít používat prohlížeč, kterej umí zobrazit html5 video.";
 
-    const asset = hexo.model("PostAsset").findOne({ post: this._id, slug: file });
+    const asset = hexo
+      .model("PostAsset")
+      .findOne({ post: this._id, slug: file });
     if (!asset) {
-      hexo.log.warn(`asset_video: ${file} not found in assets of ${this.source}`);
+      hexo.log.warn(
+        `asset_video: ${file} not found in assets of ${this.source}`,
+      );
       const ext = path.extname(file).substring(1);
       return `<div class="asset"><video width="100%" controls><source src="./${file}" type="video/${ext}">${alt}</video></div>`;
     }
@@ -280,7 +297,7 @@ hexo.extend.tag.register(
       const links = variants
         .slice()
         .reverse()
-        .map((v) => `<a href="./${v.name}" data-src="./${v.name}">${v.label}</a>`)
+        .map((v) => `<a href="./${v.name}">${v.label}</a>`)
         .join(" · ");
       switcher = `
     <div class="video-quality">Kvalita: ${links}</div>
@@ -291,7 +308,7 @@ hexo.extend.tag.register(
     <div class="asset">
       <video width="100%" controls preload="metadata">
         ${sources}
-        ${escapeAttr(alt)}
+        ${escapeHtml(alt)}
       </video>
     </div>${switcher}
     `;
