@@ -32,23 +32,6 @@ hexo.extend.filter.register(
 );
 
 // CUSTOM TAGS //
-hexo.extend.tag.register("asset_video", function (args, content) {
-  const file = args[0] || "";
-  const ext = path.extname(file).substring(1);
-  const alt =
-    args[1] ||
-    "Čas vylézt z jeskyně a začít používat prohlížeč, kterej umí zobrazit html5 video.";
-
-  return `
-    <div class="asset">
-      <video width="100%" controls>
-        <source src="./${file}" type="video/${ext}">
-        ${alt}
-      </video>
-    </div>
-    `;
-});
-
 hexo.extend.tag.register("asset_vimeo", function (args) {
   return `<div class="asset">
 		<div style="padding:56.25% 0 0 0;position:relative;">
